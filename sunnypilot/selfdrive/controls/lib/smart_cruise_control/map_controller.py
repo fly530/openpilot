@@ -1,5 +1,6 @@
 import json
 import math
+from dataclasses import dataclass
 import platform
 
 from cereal import custom
@@ -62,6 +63,26 @@ def distance_to_point(ax, ay, bx, by):
   return R * c  # in meters
 
 
+@dataclass(frozen=True)
+class DecelProfile:
+  """How quickly the car can follow a lower target speed. The default is openpilot's own longitudinal control.
+
+  With the stock ACC driven through its set speed buttons (ICBM), the car only starts slowing after the set
+  speed has been stepped down press by press and the ACC has reacted, and the ACC may slow down less hard.
+  """
+  accel: float = TARGET_ACCEL   # m/s^2
+  response_time: float = 0.     # s before the car starts slowing
+  step: float = 0.              # m/s per set speed button press, 0 = set directly
+  step_time: float = 0.         # s per press
+
+  def lag_time(self, v_ego: float, v_target: float) -> float:
+    presses = math.ceil(max(v_ego - v_target, 0.) / self.step) if self.step > 0. else 0
+    return self.response_time + presses * self.step_time
+
+
+DEFAULT_DECEL_PROFILE = DecelProfile()
+
+
 class SmartCruiseControlMap:
   v_target: float = 0
   a_target: float = 0.
@@ -70,7 +91,8 @@ class SmartCruiseControlMap:
   output_v_target: float = V_CRUISE_UNSET
   output_a_target: float = 0.
 
-  def __init__(self):
+  def __init__(self, profile: DecelProfile = DEFAULT_DECEL_PROFILE):
+    self.profile = profile
     self.params = Params()
     self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
     self.enabled = self.params.get_bool("SmartCruiseControlMap")
@@ -141,7 +163,7 @@ class SmartCruiseControlMap:
 
       d = forward_distances[i]
 
-      a_diff = (self.a_ego - TARGET_ACCEL)
+      a_diff = (self.a_ego - self.profile.accel)
       accel_t = abs(a_diff / TARGET_JERK)
       min_accel_v = calculate_velocity(accel_t, TARGET_JERK, self.a_ego, self.v_ego)
 
@@ -166,10 +188,11 @@ class SmartCruiseControlMap:
         max_d = calculate_distance(t, TARGET_JERK, self.a_ego, self.v_ego)
 
         # calculate additional time needed based on target accel
-        t = abs((min_accel_v - tv) / TARGET_ACCEL)
-        max_d += calculate_distance(t, 0, TARGET_ACCEL, min_accel_v)
+        t = abs((min_accel_v - tv) / self.profile.accel)
+        max_d += calculate_distance(t, 0, self.profile.accel, min_accel_v)
 
-      if d < max_d + tv * TARGET_OFFSET:
+      # start early enough for the set speed buttons and the stock ACC to react (ICBM)
+      if d < max_d + tv * TARGET_OFFSET + self.v_ego * self.profile.lag_time(self.v_ego, tv):
         valid_velocities.append((float(tv), tlat, tlon))
 
     # Find the smallest velocity we need to adjust for
