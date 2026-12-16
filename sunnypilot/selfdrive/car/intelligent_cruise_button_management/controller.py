@@ -41,6 +41,7 @@ class IntelligentCruiseButtonManagement:
     self.is_ready = False
     self.is_ready_prev = False
     self.v_target_ms_last = 0.0
+    self.v_restore_cluster: int | None = None
     self.is_metric = False
 
     self.cruise_button_timers = CRUISE_BUTTON_TIMER
@@ -53,11 +54,24 @@ class IntelligentCruiseButtonManagement:
     speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
     ms_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
-    self.v_target_ms_last = apply_hysteresis(LP_SP.vTarget, self.v_target_ms_last, HYST_GAP * ms_conv)
-
-    self.v_target = round(self.v_target_ms_last * speed_conv)
     self.v_cruise_min = get_minimum_set_speed(self.is_metric)
     self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
+
+    if LP_SP.longitudinalPlanSource == LongitudinalPlanSource.cruise:
+      # Nothing is asking for a lower speed. The set speed is the driver's: the planner's own cruise value
+      # lags behind the driver's button presses, and following it undoes what the driver just set. Only
+      # give back the speed a curve slowdown took away.
+      if self.v_restore_cluster is not None and self.v_cruise_cluster >= self.v_restore_cluster:
+        self.v_restore_cluster = None
+      target_cluster = self.v_cruise_cluster if self.v_restore_cluster is None else self.v_restore_cluster
+      self.v_target_ms_last = target_cluster / speed_conv
+    else:
+      # A curve (or other slowdown) wants a lower speed: remember what the driver had set.
+      if self.v_restore_cluster is None:
+        self.v_restore_cluster = self.v_cruise_cluster
+      self.v_target_ms_last = apply_hysteresis(LP_SP.vTarget, self.v_target_ms_last, HYST_GAP * ms_conv)
+
+    self.v_target = round(self.v_target_ms_last * speed_conv)
 
   def update_state_machine(self) -> custom.IntelligentCruiseButtonManagement.SendButtonState:
     self.pre_active_timer = max(0, self.pre_active_timer - 1)
@@ -119,8 +133,11 @@ class IntelligentCruiseButtonManagement:
 
     self.is_metric = is_metric
 
-    self.update_calculations(CS, LP_SP)
     self.update_readiness(CS, CC)
+    if not self.is_ready:
+      # The driver pressed a button, overrode or disengaged: whatever was set now is theirs.
+      self.v_restore_cluster = None
+    self.update_calculations(CS, LP_SP)
 
     self.cruise_button = self.update_state_machine()
 
